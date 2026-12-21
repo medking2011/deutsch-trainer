@@ -135,7 +135,8 @@
 <main id="app"></main>
 <div class="footerTools">
  <button onclick="exportData()">💾 Exporter JSON</button>
- <button onclick="document.getElementById('importFile').click()">📂 Importer JSON</button>
+ <button onclick="document.getElementById('importFile').click()">➕ Ajouter des cas (JSON)</button>
+ <button onclick="downloadImportBackup()">🛟 Sauvegarde avant import</button>
  <input type="file" id="importFile" accept=".json" style="display:none" onchange="importData(this)">
 </div>
 <div id="palette">
@@ -778,7 +779,7 @@ FR: Cordialement`,audioMode:null,audioName:null});
 /* Migration v3 : contenu unique par sujet — les anciens sujets (text/dialog) sont supprimés */
 function migrateV3(){
  if(store.v>=3)return;
- for(const t of store.themes)t.subjects=[];
+ for(const t of store.themes)t.subjects=Array.isArray(t.subjects)?t.subjects.filter(s=>s&&typeof s.id==='string'&&typeof s.titel==='string'&&typeof s.content==='string'):[];
  store.v=3;
  if(!store.themes.some(t=>t.subjects.length)){
   if(!store.themes.length)seedExamples();
@@ -1351,15 +1352,51 @@ function exportData(){
  a.download='deutsch_trainer_'+new Date().toISOString().slice(0,10)+'.json';
  a.click();
 }
-function importData(inp){
- const f=inp.files[0];if(!f)return;
- const r=new FileReader();
- r.onload=async()=>{try{
-   const d=JSON.parse(r.result);
-   if(d.themes){store=d;ensureSettings();if(store.themes.length)view.themeId=store.themes[0].id;await save();render();showToast('✅ Import réussi');}
-   else showToast('⚠️ Fichier invalide');
-  }catch(e){showToast('⚠️ Fichier invalide');}};
- r.readAsText(f);
+// Additive import: existing category/case IDs and all local metadata remain intact.
+function mergeImportedCases(current, incoming){
+ const validTheme=t=>t&&typeof t.id==='string'&&t.id.length&&typeof t.name==='string'&&Array.isArray(t.subjects)&&t.subjects.every(s=>s&&typeof s.id==='string'&&s.id.length&&typeof s.titel==='string'&&typeof s.content==='string');
+ if(!incoming||!Array.isArray(incoming.themes)||!incoming.themes.every(validTheme)||(incoming.v!=null&&incoming.v!==3))throw Error('Format JSON incompatible.');
+ const data=JSON.parse(JSON.stringify(current));
+ const themes=new Map(data.themes.map(t=>[t.id,t]));
+ const subjectIds=new Set(data.themes.flatMap(t=>t.subjects.map(s=>s.id)));
+ let categories=0,added=0,skipped=0;
+ for(const t of incoming.themes){
+  let target=themes.get(t.id);
+  if(!target){target={...t,subjects:[]};data.themes.push(target);themes.set(t.id,target);categories++;}
+  for(const s of t.subjects){
+   // Never overwrite an existing case, even if its text differs.
+   if(subjectIds.has(s.id)||target.subjects.some(old=>old.titel===s.titel&&old.content===s.content)){skipped++;continue;}
+   target.subjects.push(s);subjectIds.add(s.id);added++;
+  }
+ }
+ data.v=3;
+ return {data,categories,added,skipped};
+}
+const IMPORT_BACKUP_KEY='dt_before_import_v1';
+function downloadImportBackup(){
+ const text=localStorage.getItem(IMPORT_BACKUP_KEY);
+ if(!text){showToast('Aucune sauvegarde avant import disponible.');return;}
+ const url=URL.createObjectURL(new Blob([text],{type:'application/json'}));
+ const a=document.createElement('a');a.href=url;a.download='deutsch-trainer-avant-import.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+async function importData(inp){
+ const f=inp.files[0];inp.value='';if(!f)return;
+ try{
+  const d=JSON.parse(await f.text());
+  const result=mergeImportedCases(store,d);
+  if(!result.added&&!result.categories){showToast('Aucun nouveau cas. '+result.skipped+' doublon(s) ignoré(s).');return;}
+  if(!confirm('Ajouter '+result.added+' cas et '+result.categories+' catégorie(s) ? '+result.skipped+' cas déjà présents seront ignorés. Aucun cas existant ne sera remplacé.'))return;
+  // Recompute after confirmation so that a concurrent sync cannot be overwritten.
+  const final=mergeImportedCases(store,d);
+  if(!final.added&&!final.categories){showToast('Aucun nouveau cas.');return;}
+  const previous=store;
+  try{localStorage.setItem(IMPORT_BACKUP_KEY,JSON.stringify(previous));}
+  catch(e){alert('Sauvegarde impossible (stockage plein). Exporte ton JSON avant de réessayer.');return;}
+  store=final.data;ensureSettings();
+  try{await save();}catch(e){store=previous;showToast('⚠️ Import non enregistré.');return;}
+  if(!view.themeId&&store.themes.length)view.themeId=store.themes[0].id;
+  render();showToast('✅ '+final.added+' cas ajouté(s), '+final.categories+' catégorie(s), '+final.skipped+' doublon(s) ignoré(s).');
+ }catch(e){showToast('⚠️ Fichier JSON invalide : aucun cas supprimé.');}
 }
 
 /* ================= INIT ================= */
