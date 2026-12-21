@@ -110,6 +110,11 @@
  <p id="screenAwakeStatus" class="hint" role="status" aria-live="polite"></p>
 </div>
 
+<div style="max-width:736px;margin:12px auto;padding:12px;background:var(--card);border-radius:12px">
+ <label><input id="onlineTrConsent" type="checkbox" onchange="setOnlineTranslation(this.checked)"> 🌐 Traduction en ligne de secours (MyMemory)</label>
+ <p class="hint">Traduction locale prioritaire. Si elle échoue, seuls les mots ou phrases demandés par un clic sur 🌐 sont envoyés à MyMemory. N'envoyez pas de données confidentielles ou de patients. Les indices automatiques et l'export restent locaux.</p>
+</div>
+
 <section id="cloudPanel" style="max-width:736px;margin:12px auto;padding:12px;background:var(--card);border-radius:12px">
 <h2>☁️ Mes cas en ligne</h2>
 <p id="cloudStatus" class="hint" role="status" aria-live="polite">Connecte GitHub une fois sur cet appareil pour activer le chargement et l’enregistrement automatiques.</p>
@@ -532,20 +537,89 @@ function speakSel(times){
  once();
 }
 
-/* ===== TRADUCTION LOCALE CHROME (de→fr, éphémère, jamais sauvegardée) ===== */
-const TR_AVAILABLE = ('Translator' in self);
-let _translator=null;
-async function getTranslator(){
- if(!TR_AVAILABLE)return null;
- if(_translator)return _translator;
- try{ _translator=await Translator.create({sourceLanguage:'de',targetLanguage:'fr'}); }
- catch(e){ return null; }
- return _translator;
+/* ===== TRADUCTION DE→FR : Chrome local d'abord, puis MyMemory sur demande ===== */
+const TR_AVAILABLE = true; // show manual translation controls on every browser
+const LOCAL_TR_AVAILABLE = ('Translator' in self);
+const ONLINE_TR_KEY='dt_online_translation_consent_v1';
+let _translator=null, _translatorPending=null;
+const _trCache=new Map();
+let _onlineConsent=false;
+try{_onlineConsent=localStorage.getItem(ONLINE_TR_KEY)==='yes';}catch(e){}
+function setOnlineTranslation(enabled){
+ if(enabled&&!_onlineConsent&&!confirm("Autoriser MyMemory à recevoir uniquement les mots ou phrases que vous demandez de traduire, si la traduction locale échoue ? Ne sélectionnez pas de données de patients ni de texte confidentiel."))enabled=false;
+ _onlineConsent=!!enabled;
+ try{localStorage.setItem(ONLINE_TR_KEY,enabled?'yes':'no');}catch(e){}
+ const box=document.getElementById('onlineTrConsent');if(box)box.checked=_onlineConsent;
+ return _onlineConsent;
 }
-async function trText(t){
- const tr=await getTranslator();
- if(!tr)return null;
- try{ return await tr.translate(t); }catch(e){ return null; }
+document.getElementById('onlineTrConsent').checked=_onlineConsent;
+async function getTranslator(){
+ if(!LOCAL_TR_AVAILABLE)return null;
+ if(_translator)return _translator;
+ if(!_translatorPending){_translatorPending=(async()=>{
+  try{
+   if(typeof Translator.availability==='function'&&await Translator.availability({sourceLanguage:'de',targetLanguage:'fr'})==='unavailable')return null;
+   _translator=await Translator.create({sourceLanguage:'de',targetLanguage:'fr'});
+   return _translator;
+  }catch(e){return null;}
+  finally{_translatorPending=null;}
+ })();}
+ return _translatorPending;
+}
+async function localTranslation(t){
+ let timer;
+ try{
+  return await Promise.race([
+   (async()=>{const tr=await getTranslator();return tr?await tr.translate(t):null;})(),
+   new Promise(resolve=>{timer=setTimeout(()=>resolve(null),12000);})
+  ]);
+ }catch(e){return null;}
+ finally{clearTimeout(timer);}
+}
+function splitTranslationText(text,maxBytes=450){
+ const encoder=new TextEncoder(), chunks=[];
+ let part='';
+ for(const word of text.match(/\S+\s*|\s+/gu)||[]){
+  if(encoder.encode(part+word).length<=maxBytes){part+=word;continue;}
+  if(part.trim())chunks.push(part.trim());part='';
+  if(encoder.encode(word).length<=maxBytes){part=word;continue;}
+  for(const char of word){if(encoder.encode(part+char).length>maxBytes){chunks.push(part.trim());part='';}part+=char;}
+ }
+ if(part.trim())chunks.push(part.trim());
+ return chunks.filter(Boolean);
+}
+async function onlineTranslation(t){
+ // Never send text without consent; no credentials, files, patient records or bulk exports.
+ if(!_onlineConsent&&!setOnlineTranslation(true))return null;
+ if(new TextEncoder().encode(t).length>3000){
+  showToast('⚠️ Sélection trop longue pour la traduction en ligne.');return null;
+ }
+ const outputs=[];
+ for(const chunk of splitTranslationText(t)){
+  if(!_onlineConsent)return null;
+  const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),12000);
+  try{
+   const url='https://api.mymemory.translated.net/get?'+new URLSearchParams({q:chunk,langpair:'de|fr'});
+   const response=await fetch(url,{signal:abort.signal,credentials:'omit',referrerPolicy:'no-referrer',cache:'no-store'});
+   if(!response.ok)return null;
+   const d=await response.json();
+   if(Number(d.responseStatus)!==200||d.quotaFinished||typeof d.responseData?.translatedText!=='string')return null;
+   const out=new DOMParser().parseFromString(d.responseData.translatedText,'text/html').body.textContent.trim();
+   if(!out||/^MYMEMORY WARNING/i.test(out))return null;
+   outputs.push(out);
+  }catch(e){return null;}
+  finally{clearTimeout(timer);}
+ }
+ return outputs.join(' ')||null;
+}
+async function trText(t,allowOnline=false){
+ if(typeof t!=='string'||!t.trim())return null;
+ t=t.trim();
+ if(_trCache.has(t))return _trCache.get(t);
+ let out=await localTranslation(t);
+ if(!out&&allowOnline)out=await onlineTranslation(t);
+ if(out)_trCache.set(t,out); // do not cache failures
+ return out||null;
 }
 async function translateSel(){
  if(!_selText)return;
@@ -563,7 +637,7 @@ async function translateSel(){
  }catch(e){ box.style.left='10vw'; box.style.bottom='80px'; }
  box.innerHTML='🌐 …';
  hidePalette(); window.getSelection().removeAllRanges();
- const out=await trText(t);
+ const out=await trText(t,true);
  box.innerHTML= out
   ? '<b style="color:var(--accent)">'+esc(t)+'</b><br>🌐 '+esc(out)+'<div style="font-size:.7rem;color:var(--muted);margin-top:6px">tap pour fermer</div>'
   : '⚠️ Traduction indisponible';
@@ -574,7 +648,7 @@ async function trRep(btn,txt){
  const old=rep.querySelector('.mtr');
  if(old){old.remove();return;} // 2e clic = masquer
  btn.disabled=true;
- const out=await trText(txt);
+ const out=await trText(txt,true);
  btn.disabled=false;
  if(!out){showToast('⚠️ Traduction indisponible');return;}
  const d=document.createElement('div');
@@ -586,7 +660,7 @@ async function trRep(btn,txt){
 /* 🌐 réplique masquée : le français remplace le flou comme consigne */
 async function trMasked(btn,txt){
  btn.disabled=true;
- const out=await trText(txt);
+ const out=await trText(txt,true);
  btn.disabled=false;
  if(!out){showToast('⚠️ Traduction indisponible');return;}
  const rep=btn.closest('.rep');
@@ -596,34 +670,34 @@ async function trMasked(btn,txt){
 }
 
 /* ===== Traduction d'un terme : FR: de sa ligne en priorité, sinon offline ===== */
-const _trCache={};
 function frForTerm(c,term){
  try{ const items=parseUnified(c.content||'');
   const it=items.find(x=>x.text&&x.fr&&x.text.includes(term));
   return it?it.fr:null;
  }catch(e){ return null; }
 }
-async function termTranslation(c,term){
- if(_trCache[term]!==undefined)return _trCache[term];
- let out=null;
- if(TR_AVAILABLE)out=await trText(term);
- if(!out)out=frForTerm(c,term);
- _trCache[term]=out||null;
- return _trCache[term];
+async function termTranslation(c,term,allowOnline=false){
+ const local=await trText(term,false);
+ if(local)return local;
+ const embedded=frForTerm(c,term);
+ if(embedded)return embedded;
+ if(allowOnline){const out=await onlineTranslation(term);if(out)_trCache.set(term.trim(),out);return out;}
+ return null;
 }
 async function trTerm(btn,subjectId,term){
  let c=null;
  for(const t of store.themes){const f=t.subjects.find(x=>x.id===subjectId);if(f){c=f;break;}}
  const wrap=btn.closest('.term');
  const old=wrap.querySelector('.ttr');
- if(old){old.remove();return;}
+ if(old){const failed=old.dataset.failed==='1';old.remove();if(!failed)return;}
  btn.disabled=true;
- const out=await termTranslation(c||{},term);
+ const out=await termTranslation(c||{},term,true);
  btn.disabled=false;
  const d=document.createElement('span');
  d.className='ttr';
  d.style.cssText='font-size:.78rem;color:var(--muted);font-style:italic;margin-left:4px';
- d.textContent=out?('= '+out):'= (pas de traduction)';
+ d.textContent=out?('= '+out):'= (traduction indisponible — réessayer)';
+ if(!out)d.dataset.failed='1';
  wrap.appendChild(d);
 }
 /* Changer la catégorie d'un terme : réutilise la palette flottante */
