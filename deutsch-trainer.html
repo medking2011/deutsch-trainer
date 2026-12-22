@@ -137,6 +137,11 @@
 <button id="cloudRemoteBackup" class="bigbtn ghost" hidden>Télécharger la copie de secours distante</button>
 </section>
 <nav id="nav"></nav>
+<section id="mp3Panel" hidden style="max-width:736px;margin:10px auto;padding:10px 12px;background:var(--card);border-radius:12px">
+ <strong id="mp3Title" style="color:var(--accent);font-size:.9rem">🎧 Audio enregistré</strong>
+ <audio id="subjectAudio" controls preload="metadata" hidden></audio>
+ <p id="mp3Hint" class="hint" role="status"></p>
+</section>
 <main id="app"></main>
 <div class="footerTools">
  <button onclick="exportData()">💾 Exporter JSON</button>
@@ -294,6 +299,77 @@ async function getAudioFile(s){
  }
  return await idbGet('audios',s.id);
 }
+/* Lecteur permanent : le DOM du texte peut être actualisé sans recréer le MP3. */
+const mp3Audio=document.getElementById('subjectAudio');
+const mp3Panel=document.getElementById('mp3Panel');
+const mp3Title=document.getElementById('mp3Title');
+const mp3Hint=document.getElementById('mp3Hint');
+const mp3Session=navigator.mediaSession||null;
+const mp3Actions=['play','pause','stop','seekbackward','seekforward','seekto'];
+let mp3Key=null, mp3Url=null, mp3Generation=0;
+function releaseMp3Session(){
+ if(!mp3Session)return;
+ try{mp3Session.metadata=null;mp3Session.playbackState='none';}catch(_){}
+ for(const action of mp3Actions){try{mp3Session.setActionHandler(action,null);}catch(_){}}
+ try{mp3Session.setPositionState();}catch(_){}
+}
+function unloadMp3(){
+ mp3Generation++;
+ mp3Audio.pause();
+ mp3Audio.removeAttribute('src');mp3Audio.load();
+ if(mp3Url)URL.revokeObjectURL(mp3Url);
+ mp3Url=null;mp3Key=null;mp3Panel.hidden=true;mp3Audio.hidden=true;
+ releaseMp3Session();
+}
+function updateMp3Position(){
+ if(!mp3Session||!mp3Url||!Number.isFinite(mp3Audio.duration)||mp3Audio.duration<=0)return;
+ try{mp3Session.setPositionState({duration:mp3Audio.duration,playbackRate:mp3Audio.playbackRate,position:Math.max(0,Math.min(mp3Audio.currentTime,mp3Audio.duration))});}catch(_){}
+}
+function setMp3Session(){
+ if(!mp3Session||!mp3Url)return;
+ const subject=currentSubject();
+ try{if(typeof MediaMetadata==='function')mp3Session.metadata=new MediaMetadata({title:subject?.titel||'Audio enregistré',artist:'Deutsch Trainer'});}catch(_){}
+ const seek=pos=>{if(Number.isFinite(mp3Audio.duration))mp3Audio.currentTime=Math.max(0,Math.min(pos,mp3Audio.duration));};
+ const handlers={
+  play:()=>{if(mp3Url)mp3Audio.play().catch(()=>{mp3Hint.textContent='Relance la lecture depuis la page.';});},
+  pause:()=>mp3Audio.pause(),
+  stop:()=>{mp3Audio.pause();seek(0);},
+  seekbackward:e=>seek(mp3Audio.currentTime-(e.seekOffset||10)),
+  seekforward:e=>seek(mp3Audio.currentTime+(e.seekOffset||10)),
+  seekto:e=>{if(Number.isFinite(e.seekTime))seek(e.seekTime);}
+ };
+ for(const action of mp3Actions){try{mp3Session.setActionHandler(action,handlers[action]);}catch(_){}}
+ try{mp3Session.playbackState='playing';}catch(_){}
+ updateMp3Position();
+}
+mp3Audio.addEventListener('play',()=>{
+ if(!mp3Url)return;
+ autoStop(true); // stoppe uniquement la synthèse vocale
+ setMp3Session();
+});
+mp3Audio.addEventListener('pause',()=>{
+ if(mp3Session&&mp3Url&&mp3Session.metadata){try{mp3Session.playbackState='paused';}catch(_){}}
+});
+mp3Audio.addEventListener('ended',releaseMp3Session);
+for(const event of ['loadedmetadata','durationchange','timeupdate','ratechange','seeked'])mp3Audio.addEventListener(event,updateMp3Position);
+mp3Audio.addEventListener('error',()=>{if(mp3Url){releaseMp3Session();mp3Hint.textContent='⚠️ Audio illisible. Vérifie le fichier dans Modifier.';}});
+async function syncMp3Subject(){
+ const c=view.page==='subject'?currentSubject():null;
+ if(!c||!c.audioName){if(mp3Key!==null||mp3Url||!mp3Panel.hidden)unloadMp3();return;}
+ const key=JSON.stringify([c.id,c.audioMode,c.audioName]);
+ if(key===mp3Key&&(mp3Url||!mp3Panel.hidden))return;
+ unloadMp3();mp3Key=key;
+ const request=mp3Generation;
+ mp3Panel.hidden=false;
+ mp3Title.textContent='🎧 Audio enregistré — '+c.titel;
+ mp3Hint.textContent='Chargement de l’audio local…';
+ let f;
+ try{f=await getAudioFile(c);}catch(_){}
+ if(request!==mp3Generation||key!==mp3Key)return;
+ if(!f){mp3Hint.textContent='⚠️ MP3 introuvable sur cet appareil. Ouvre Modifier pour joindre le fichier.';mp3Key=null;return;}
+ mp3Url=URL.createObjectURL(f);mp3Audio.src=mp3Url;mp3Audio.hidden=false;
+ mp3Hint.textContent='Lance ▶ sur ce lecteur MP3, puis verrouille l’écran. La lecture en arrière-plan dépend de ton navigateur. L’audio reste local.';
+}
 async function deleteAudioFile(s){
  if(s.audioMode==='folder' && dirHandle){
   try{ const ad=await audiosDir(); await ad.removeEntry(s.audioName); }catch(e){}
@@ -389,6 +465,7 @@ function _speakChunks(chunks,onAllEnd,voice){
  clearInterval(_resumeTimer);
  const tok=_playToken; // jeton : tout stop/nouvelle lecture invalide cette file
  setTimeout(()=>{
+  if(tok!==_playToken)return;
   let i=0;
   const next=()=>{
    if(tok!==_playToken){clearInterval(_resumeTimer);return;}
@@ -456,10 +533,10 @@ function settingsHTML(){
 /* ===== LECTURE AUTOMATIQUE — une seule lecture à la fois (jeton), boucle, ×N par ligne ===== */
 let auto={playing:false,idx:0,rep:0,list:[],loop:false};
 let _playToken=0;
-function newPlay(){ _playToken++; _speaking=false; clearInterval(_resumeTimer); speechSynthesis.cancel(); return _playToken; }
+function newPlay(keepMp3=false){ if(!keepMp3&&mp3Url){mp3Audio.pause();releaseMp3Session();} _playToken++; _speaking=false; clearInterval(_resumeTimer); speechSynthesis.cancel(); return _playToken; }
 function clearHighlights(){ document.querySelectorAll('.rep.playing').forEach(e=>e.classList.remove('playing')); document.querySelectorAll('[id^=repb_]').forEach(e=>e.textContent=e.dataset.base||''); }
-function autoStop(){
- newPlay(); auto.playing=false; auto.idx=0; auto.rep=0;
+function autoStop(keepMp3=false){
+ newPlay(keepMp3); auto.playing=false; auto.idx=0; auto.rep=0;
  clearHighlights(); markStartLine();
  setPlayIcons(false);
 }
@@ -959,7 +1036,7 @@ async function deleteThemeConfirmed(){
 }
 
 function render(){
- autoStop(); auto.list=[]; const _tb=document.getElementById('trBox'); if(_tb)_tb.remove(); auto.loop=auto.loop||false; if(document.getElementById('palette'))hidePalette();
+ autoStop(true); syncMp3Subject(); auto.list=[]; const _tb=document.getElementById('trBox'); if(_tb)_tb.remove(); auto.loop=auto.loop||false; if(document.getElementById('palette'))hidePalette();
  renderNav();
  const mb=document.getElementById('miniBar');
  if(mb)mb.style.display=(view.page==='subject'&&!view.luecken)?'flex':'none';
@@ -1057,8 +1134,9 @@ function renderEdit(app){
  <label>Contenu (dialogue OU texte — détection automatique)<br>
   <span style="font-weight:400">Nom: = réplique (nom libre) · sans Nom: = texte, 1 ligne = 1 bloc Lücken · FR: = traduction · ****Titre = section · **** seul = séparer (dialogue) / regrouper (texte)</span></label>
  <textarea id="fContent" style="min-height:280px" placeholder="Kunde: Guten Tag, ich hätte eine Frage...&#10;FR: Bonjour, j'aurais une question...&#10;Verkäufer: Ja gerne!&#10;&#10;— ou un texte simple, une ligne par bloc —">${c.content||''}</textarea>
- <label>Audio MP3 (optionnel — ElevenLabs) ${c.audioName?'<span class="badge">MP3: '+c.audioName+'</span>':''}</label>
+ <label>Audio MP3 (optionnel — lecture écran verrouillé) ${c.audioName?'<span class="badge">MP3: '+c.audioName+'</span>':''}</label>
  <input type="file" id="fAudio" accept="audio/*">
+ <p class="hint">Ajoute un audio depuis ton téléphone pour l’écouter hors ligne, même écran verrouillé (selon Chrome).</p>
  ${c.audioName?'<button class="bigbtn danger-btn" onclick="removeAudioFromSubject()">🗑️ Supprimer le MP3</button>':''}
  <button class="bigbtn primary" onclick="saveSubject()">💾 Enregistrer le sujet</button>`;
 }
@@ -1135,8 +1213,7 @@ async function renderSubject(app){
  let html=`
  <div class="backbar"><button onclick="goList()">← Sujets</button>
   <button onclick="editSubject('${c.id}')">✏️ Modifier</button></div>
- <h2>${isDialog?'💬':'📄'} ${c.titel}</h2>
- <div id="audioZone"></div>`;
+ <h2>${isDialog?'💬':'📄'} ${c.titel}</h2>`;
 
  /* ---- BARRE D'OPTIONS ---- */
  html+=`<div class="autoBar" style="flex-wrap:wrap">`;
@@ -1230,11 +1307,7 @@ async function renderSubject(app){
  const fa=document.querySelector('.frAuto');
  if(fa){ trText(fa.dataset.de).then(out=>{ if(out)fa.textContent='🌐 '+out+' — dis-le en allemand !'; else fa.closest('.rep').classList.add('hiddenTxt'),fa.textContent=''; }); }
  if(view.luecken&&view.revealed>0)scrollToCurrentRep();
- if(c.audioName){
-  const f=await getAudioFile(c);
-  if(f)document.getElementById('audioZone').innerHTML=`<audio controls src="${URL.createObjectURL(f)}"></audio>`;
-  else document.getElementById('audioZone').innerHTML=`<p class="hint">⚠️ MP3 introuvable (dossier non connecté ?).</p>`;
- }
+
 }
 function revealNext(){
  const c=currentSubject();
